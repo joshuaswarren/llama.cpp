@@ -5083,8 +5083,9 @@ static void ggml_vk_device_start_keepalive(vk_device& device);
 // Turnip on Adreno 6xx gives wrong results for the integer dot product (q8_1 matmul paths)
 // https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17155
 // TODO: remove once that is fixed in Mesa
-static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_id) {
-    return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
+static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_id, vk_device_architecture arch) {
+    return (driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6)
+        || (driver_id == vk::DriverId::eMesaRadv && arch == AMD_RDNA4);
 }
 
 vk_device ggml_vk_get_device(size_t idx) {
@@ -5385,7 +5386,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
-        if (ggml_vk_integer_dot_broken(device->driver_id, device->properties.deviceID)) {
+        if (ggml_vk_integer_dot_broken(device->driver_id, device->properties.deviceID, device->architecture)) {
             device->integer_dot_product = false;
         }
 
@@ -6386,7 +6387,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
                        && (shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated ||
                            shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated)
                        && shader_integer_dot_product_features.shaderIntegerDotProduct
-                       && !ggml_vk_integer_dot_broken(driver_props.driverID, props2.properties.deviceID);
+                       && !ggml_vk_integer_dot_broken(driver_props.driverID, props2.properties.deviceID, device_architecture);
 
     coopmat_support = coopmat_support
 #if defined(VK_KHR_cooperative_matrix)
