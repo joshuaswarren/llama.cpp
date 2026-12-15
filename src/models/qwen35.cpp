@@ -181,21 +181,17 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
         ggml_build_forward_expand(gf, cur);
 
-        const bool crop_last = il == n_layer - 1 && crop_before_nextn(inp_out_ids);
-
         // Determine layer type and build appropriate attention mechanism
         if (hparams.is_recr(il)) {
             // Linear attention layer (gated delta net)
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
-            if (crop_last) {
-                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-            }
         } else {
             // Full attention layer
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, crop_last ? inp_out_ids : nullptr, il);
+            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
         }
 
-        if (crop_last) {
+        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
@@ -302,7 +298,6 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        ggml_tensor *             inp_out_ids,
         int                       il) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -357,11 +352,6 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
                 nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "attn_pregate", il);
-
-    if (inp_out_ids) {
-        cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);
-        gate = ggml_get_rows(ctx0, gate, inp_out_ids);
-    }
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
