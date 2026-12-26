@@ -900,13 +900,34 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
 }
 
 void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
-    if (ctx->seqs.empty()) {
+    if (ctx->submissions.empty()) {
         if (fence) {
             ctx->p->q->handle->submit({}, fence);
         }
         return;
     }
     VK_LOG_DEBUG("ggml_vk_submit(" << ctx << ", " << fence << ")");
+
+    const auto wait_ready = [](const vk_submission & submission) {
+        if (submission.ready) {
+            while (submission.ready->load(std::memory_order_acquire) < submission.ready_value) {
+                YIELD();
+            }
+        }
+    };
+
+    // Graph batches normally contain one command buffer with no semaphore dependencies.
+    // Submit it directly instead of allocating arrays for timeline semaphore submission.
+    if (ctx->submissions.size() == 1) {
+        const auto & submission = ctx->submissions.front();
+        if (submission.wait_semaphores.empty() && submission.signal_semaphores.empty()) {
+            wait_ready(submission);
+            const vk::SubmitInfo info(0, nullptr, nullptr, 1, &submission.buffer->buf, 0, nullptr);
+            ctx->p->q->handle->submit(info, fence);
+            ctx->submissions.clear();
+            return;
+        }
+    }
 
     std::vector<std::vector<uint64_t>> tl_wait_vals;
     std::vector<std::vector<uint64_t>> tl_signal_vals;
@@ -917,11 +938,7 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
     int idx = -1;
     std::vector<std::vector<vk::PipelineStageFlags>> stage_flags;
 
-    size_t reserve = 0;
-
-    for (const auto& sequence : ctx->seqs) {
-        reserve += sequence.size();
-    }
+    const size_t reserve = ctx->submissions.size();
 
     // Pre-reserve vectors to prevent reallocation, which invalidates pointers
     tl_wait_semaphores.reserve(reserve);
@@ -932,53 +949,47 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
     submit_infos.reserve(reserve);
     stage_flags.reserve(reserve);
 
-    for (const auto& sequence : ctx->seqs) {
-        for (const auto& submission : sequence) {
-            if (submission.ready) {
-                while (submission.ready->load(std::memory_order_acquire) < submission.ready_value) {
-                    YIELD();
-                }
-            }
-            stage_flags.push_back({});
-            idx++;
-            tl_wait_vals.push_back({});
-            tl_wait_semaphores.push_back({});
-            tl_signal_vals.push_back({});
-            tl_signal_semaphores.push_back({});
-            for (size_t i = 0; i < submission.wait_semaphores.size(); i++) {
-                stage_flags[idx].push_back(ctx->p->q->stage_flags);
-                tl_wait_vals[idx].push_back(submission.wait_semaphores[i].value);
-                tl_wait_semaphores[idx].push_back(submission.wait_semaphores[i].s);
-            }
-            for (size_t i = 0; i < submission.signal_semaphores.size(); i++) {
-                tl_signal_vals[idx].push_back(submission.signal_semaphores[i].value);
-                tl_signal_semaphores[idx].push_back(submission.signal_semaphores[i].s);
-            }
-            tl_submit_infos.push_back({
-                (uint32_t) submission.wait_semaphores.size(),
-                tl_wait_vals[idx].data(),
-                (uint32_t) submission.signal_semaphores.size(),
-                tl_signal_vals[idx].data(),
-            });
-            tl_submit_infos[idx].sType = vk::StructureType::eTimelineSemaphoreSubmitInfo;
-            tl_submit_infos[idx].pNext = nullptr;
-            vk::SubmitInfo si{
-                (uint32_t) submission.wait_semaphores.size(),
-                tl_wait_semaphores[idx].data(),
-                stage_flags[idx].data(),
-                1,
-                &submission.buffer->buf,
-                (uint32_t) submission.signal_semaphores.size(),
-                tl_signal_semaphores[idx].data(),
-            };
-            si.setPNext(&tl_submit_infos[idx]);
-            submit_infos.push_back(si);
+    for (const auto& submission : ctx->submissions) {
+        wait_ready(submission);
+        stage_flags.push_back({});
+        idx++;
+        tl_wait_vals.push_back({});
+        tl_wait_semaphores.push_back({});
+        tl_signal_vals.push_back({});
+        tl_signal_semaphores.push_back({});
+        for (size_t i = 0; i < submission.wait_semaphores.size(); i++) {
+            stage_flags[idx].push_back(ctx->p->q->stage_flags);
+            tl_wait_vals[idx].push_back(submission.wait_semaphores[i].value);
+            tl_wait_semaphores[idx].push_back(submission.wait_semaphores[i].s);
         }
+        for (size_t i = 0; i < submission.signal_semaphores.size(); i++) {
+            tl_signal_vals[idx].push_back(submission.signal_semaphores[i].value);
+            tl_signal_semaphores[idx].push_back(submission.signal_semaphores[i].s);
+        }
+        tl_submit_infos.push_back({
+            (uint32_t) submission.wait_semaphores.size(),
+            tl_wait_vals[idx].data(),
+            (uint32_t) submission.signal_semaphores.size(),
+            tl_signal_vals[idx].data(),
+        });
+        tl_submit_infos[idx].sType = vk::StructureType::eTimelineSemaphoreSubmitInfo;
+        tl_submit_infos[idx].pNext = nullptr;
+        vk::SubmitInfo si{
+            (uint32_t) submission.wait_semaphores.size(),
+            tl_wait_semaphores[idx].data(),
+            stage_flags[idx].data(),
+            1,
+            &submission.buffer->buf,
+            (uint32_t) submission.signal_semaphores.size(),
+            tl_signal_semaphores[idx].data(),
+        };
+        si.setPNext(&tl_submit_infos[idx]);
+        submit_infos.push_back(si);
     }
 
     ctx->p->q->handle->submit(submit_infos, fence);
 
-    ctx->seqs.clear();
+    ctx->submissions.clear();
 }
 
 uint32_t ggml_vk_find_queue_family_index(std::vector<vk::QueueFamilyProperties>& queue_family_props, const vk::QueueFlags& required, const vk::QueueFlags& avoid, int32_t compute_index, uint32_t min_num_queues) {
@@ -5863,7 +5874,7 @@ void ggml_vk_cmd_label_begin(vk::CommandBuffer buf, const char * name) {
 }
 
 void ggml_vk_ctx_end(vk_context& ctx) {
-    VK_LOG_DEBUG("ggml_vk_ctx_end(" << ctx << ", " << ctx->seqs.size() << ")");
+    VK_LOG_DEBUG("ggml_vk_ctx_end(" << ctx << ", " << ctx->submissions.size() << ")");
     if (ctx->s == nullptr) {
         return;
     }
@@ -5887,8 +5898,8 @@ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx) {
         ggml_vk_ctx_end(subctx);
     }
 
-    subctx->seqs.push_back({ ggml_vk_begin_submission(device, *subctx->p) });
-    subctx->s = subctx->seqs[subctx->seqs.size() - 1].data();
+    subctx->submissions.push_back(ggml_vk_begin_submission(device, *subctx->p));
+    subctx->s = &subctx->submissions.back();
 
     if (vk_instance.debug_utils_support) {
         // outermost region, one per command buffer, so the gaps between submits stand out
@@ -5948,7 +5959,7 @@ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
     }
 
     ctx->transfer_semaphore.value++;
-    cpy_ctx->seqs.back().back().signal_semaphores.push_back(ctx->transfer_semaphore);
+    cpy_ctx->submissions.back().signal_semaphores.push_back(ctx->transfer_semaphore);
 
     ggml_vk_submit(cpy_ctx, {});
     ctx->transfer_ctx.reset();
@@ -13075,7 +13086,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
     vk_context subctx = ctx->tensor_ctxs[tensor_idx].lock();
 
     // Only run if ctx hasn't been submitted yet
-    if (!subctx->seqs.empty()) {
+    if (!subctx->submissions.empty()) {
 #ifdef GGML_VULKAN_CHECK_RESULTS
         ggml_vk_check_results_0(ctx, cgraph, tensor_idx);
 #endif

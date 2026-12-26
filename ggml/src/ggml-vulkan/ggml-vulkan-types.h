@@ -1109,8 +1109,6 @@ struct vk_submission {
     uint64_t ready_value = 0;
 };
 
-typedef std::vector<vk_submission> vk_sequence;
-
 #define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
 
 #define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
@@ -1137,7 +1135,7 @@ struct vk_staging_memset {
 
 struct vk_context_struct {
     vk_submission * s;
-    std::vector<vk_sequence> seqs;
+    std::vector<vk_submission> submissions;
 
     int exit_tensor_idx;
 

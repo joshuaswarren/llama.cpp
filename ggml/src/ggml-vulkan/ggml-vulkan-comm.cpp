@@ -150,7 +150,7 @@ static void ggml_vk_comm_submit(ggml_backend_vk_context * ctx, vk_context & c, v
     c->in_memcpys.clear();
     c->memsets.clear();
     if (signal) {
-        c->seqs.back().back().signal_semaphores.push_back({ signal, value });
+        c->submissions.back().signal_semaphores.push_back({ signal, value });
     }
     ggml_vk_submit(c, {});
     ctx->submit_pending = true;
